@@ -59,9 +59,17 @@ static CMTimeRange SKTimeRange(id obj) {
 @property (nonatomic, strong) id sourceClip;     // browser clip the word belongs to (source view only)
 @property (nonatomic) CMTime clipOrigin;         // that clip's start time, i.e. its media timecode origin
 @property (nonatomic) CMTime clipFrame;          // that clip's frame duration (may differ from the project's)
+@property (nonatomic) BOOL nested;               // v129: from inside a compound / multicam clip
+@property (nonatomic) double clipShift;          // v129: add to srcStart for the time since the start of the browser clip shown (0 unless nested)
 @property (nonatomic, strong) id connectedClip;  // timeline view: the connected clip the word is from (nil = primary storyline)
 @end
 @implementation SKWord
+// What the word's times count from in source view: its file, or the compound / multicam clip around it.
+- (NSString *)sourceKey { return self.nested && self.sourceClip ? [NSString stringWithFormat:@"%p", self.sourceClip] : self.mediaPath ?: @""; }
+- (NSString *)sourceName {
+    if (self.nested && self.sourceClip) @try { NSString *n = [self.sourceClip valueForKey:@"displayName"]; if (n.length) return n; } @catch (id e) {}
+    return [[self.mediaPath lastPathComponent] stringByDeletingPathExtension] ?: @"";
+}
 @end
 
 @class SKInspectorModuleTranscript;
@@ -610,6 +618,181 @@ static BOOL SKAssetHasVideo(id asset) {
     SEL s = NSSelectorFromString(@"videoSourceCount");
     if (![asset respondsToSelector:s]) return YES;
     return ((long(*)(id,SEL))objc_msgSend)(asset, s) > 0;
+}
+
+@class SKRawWord;
+// v129: compound and multicam clips. FCP's -assets lists every file somewhere inside them, but the
+// clip itself holds no items: its content is another sequence (referencedSequence), where each file
+// has its own position and trim. Before v129 the outer clip's trim was applied to every file, which
+// put words in the wrong place or dropped them. SKNestedSegments walks that inner timeline and
+// returns the stretches of media that play inside a window of the outer clip, in order, each as
+//   @{asset, t0: start in the outer clip's own time, dur: length in that time,
+//     trim: where it starts in the file (s), rate: file seconds per outer second}
+// Same rule as the main timeline: the inner primary storyline speaks, connected clips fill in where
+// it has nothing to say. A multicam clip uses its active audio angle(s).
+static NSArray<NSArray<SKRawWord *> *> *SKPhrasesForAsset(id asset);
+static NSArray *SKListOf(id obj, NSString *key) {
+    if (![obj respondsToSelector:NSSelectorFromString(key)]) return @[];
+    id v = [obj valueForKey:key];
+    return [v isKindOfClass:[NSSet class]] ? [(NSSet *)v allObjects] : [v isKindOfClass:[NSArray class]] ? v : @[];
+}
+// v129: the files of the item itself. FCP's -assets also counts every clip attached to the item (even
+// for a gap), so an interview with a talking clip connected to it listed both clips' words.
+static NSArray *SKOwnAssets(id item) {
+    if ([NSStringFromClass([item class]) containsString:@"Gap"]) return @[];
+    NSArray *all = SKAssetsForItem(item);
+    @try {
+        NSMutableSet *attached = [NSMutableSet set];
+        for (id a in SKListOf(item, @"anchoredItems")) [attached addObjectsFromArray:SKAssetsForItem(a)];
+        if (!attached.count) return all;
+        NSMutableArray *own = [NSMutableArray array];
+        for (id a in all) {
+            BOOL mine = ![attached containsObject:a];
+            // The same file can be both the item's and an attached clip's: look inside the item.
+            if (!mine) for (id c in SKListOf(item, @"containedItems")) { id comp = nil; if (SKFindComponentForAsset(c, a, 0, &comp)) { mine = YES; break; } }
+            if (mine) [own addObject:a];
+        }
+        // A bare media component (no items inside) whose video and audio halves share one file.
+        return own.count || SKListOf(item, @"containedItems").count ? own : all;
+    } @catch (id e) { return all; }
+}
+static id SKNestedOwner(id clip) {   // the FFAnchoredClip / FFAnchoredAngle that references a sequence, or nil
+    @try {
+        SEL po = NSSelectorFromString(@"primaryObject"), rs = NSSelectorFromString(@"referencedSequence");
+        id o = clip;
+        if ([o respondsToSelector:po]) o = ((id(*)(id,SEL))objc_msgSend)(o, po) ?: clip;   // a browser clip is a sequence around it
+        if ([o respondsToSelector:rs] && ((id(*)(id,SEL))objc_msgSend)(o, rs)) return o;
+    } @catch (id e) {}
+    return nil;
+}
+static double SKClippedStart(id item, double rate) {   // where an item's visible part starts, in its own (source-speed) time
+    double s = 0; CMTimeRange c;
+    if (rate != 1 && SKUntimedClippedStart(item, &s)) return s;
+    return SKInvokeRange(item, @"clippedRange", nil, &c) && CMTIME_IS_NUMERIC(c.start) ? CMTimeGetSeconds(c.start) : 0;
+}
+static NSArray *SKActiveAudioAngles(id owner) {   // angle containers that supply the audio, the video's own angle first
+    SEL find = NSSelectorFromString(@"angleObjectForAngleID:");
+    if (![owner respondsToSelector:find]) return @[];
+    NSString *video = [owner respondsToSelector:NSSelectorFromString(@"videoAngle")] ? [owner valueForKey:@"videoAngle"] : nil;
+    NSMutableArray *ids = [[[SKListOf(owner, @"audioAngles") valueForKey:@"description"] sortedArrayUsingSelector:@selector(compare:)] mutableCopy];
+    if (video && [ids containsObject:video]) { [ids removeObject:video]; [ids insertObject:video atIndex:0]; }
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *i in ids) { id a = ((id(*)(id,SEL,id))objc_msgSend)(owner, find, i); if (a) [out addObject:a]; }
+    return out;
+}
+// Lay `extra` under `main`: keep only the parts of extra's stretches where main has no words.
+static NSArray<NSDictionary *> *SKFillSegments(NSArray<NSDictionary *> *main, NSArray<NSDictionary *> *extra) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableArray *speaking = [NSMutableArray array];
+    for (NSDictionary *m in main) if ([m[@"words"] boolValue]) [speaking addObject:m];
+    for (NSDictionary *x in extra) {
+        NSMutableArray<NSValue *> *parts = [NSMutableArray arrayWithObject:[NSValue valueWithPoint:NSMakePoint([x[@"t0"] doubleValue], [x[@"t0"] doubleValue] + [x[@"dur"] doubleValue])]];
+        for (NSDictionary *m in speaking) {
+            double a = [m[@"t0"] doubleValue], b = a + [m[@"dur"] doubleValue];
+            NSMutableArray *next = [NSMutableArray array];
+            for (NSValue *v in parts) {
+                double p = v.pointValue.x, q = v.pointValue.y;
+                if (b <= p || a >= q) { [next addObject:v]; continue; }
+                if (a - p > 1e-3) [next addObject:[NSValue valueWithPoint:NSMakePoint(p, a)]];
+                if (q - b > 1e-3) [next addObject:[NSValue valueWithPoint:NSMakePoint(b, q)]];
+            }
+            parts = next;
+        }
+        for (NSValue *v in parts) {
+            NSMutableDictionary *d = [x mutableCopy];
+            d[@"t0"] = @(v.pointValue.x); d[@"dur"] = @(v.pointValue.y - v.pointValue.x);
+            d[@"trim"] = @([x[@"trim"] doubleValue] + (v.pointValue.x - [x[@"t0"] doubleValue]) * [x[@"rate"] doubleValue]);
+            [out addObject:d];
+        }
+    }
+    // A silent stretch of main that extra talks over isn't missing a transcript.
+    for (NSDictionary *m in main) {
+        BOOL covered = NO;
+        if (![m[@"words"] boolValue]) for (NSDictionary *x in out)
+            if ([x[@"words"] boolValue] && [x[@"t0"] doubleValue] < [m[@"t0"] doubleValue] + [m[@"dur"] doubleValue] - 1e-3
+                && [x[@"t0"] doubleValue] + [x[@"dur"] doubleValue] > [m[@"t0"] doubleValue] + 1e-3) { covered = YES; break; }
+        if (!covered) [out addObject:m];
+    }
+    [out sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"t0"] compare:b[@"t0"]]; }];
+    return out;
+}
+static NSArray<NSDictionary *> *SKSegmentsOfItem(id item, double c0, double c1, double t0, double rate, int depth);
+// Items of a container (inner primary storyline, connected storyline, angle) that play during
+// [w0, w1] of its own time; w0 falls at outer time t0, `rate` = container seconds per outer second.
+static NSArray<NSDictionary *> *SKSegmentsInContainer(id container, double w0, double w1, double t0, double rate, int depth) {
+    NSMutableArray *main = [NSMutableArray array], *extra = [NSMutableArray array];
+    if (!container || depth > 8 || w1 - w0 < 1e-4) return main;
+    void (^visit)(id, NSMutableArray *) = ^(id it, NSMutableArray *into) {
+        CMTimeRange eff;
+        if (!SKInvokeRange(container, @"effectiveRangeOfObject:", it, &eff) || !CMTIME_IS_NUMERIC(eff.start) || !CMTIME_IS_NUMERIC(eff.duration)) return;
+        double s = CMTimeGetSeconds(eff.start), a = MAX(w0, s), b = MIN(w1, s + CMTimeGetSeconds(eff.duration));
+        if (b - a < 1e-4) return;
+        double r = SKClipRate(it), c = SKClippedStart(it, r) + (a - s) * r;
+        [into addObjectsFromArray:SKSegmentsOfItem(it, c, c + (b - a) * r, t0 + (a - w0) / rate, rate * r, depth + 1)];
+    };
+    for (id it in SKListOf(container, @"containedItems")) {
+        visit(it, main);
+        for (id a in SKListOf(it, @"anchoredItems")) {
+            NSString *cls = NSStringFromClass([a class]);
+            if (![cls containsString:@"Caption"] && ![cls containsString:@"Marker"]) visit(a, extra);
+        }
+    }
+    return SKFillSegments(main, extra);
+}
+// The stretches playing during [c0, c1] of an item's own time.
+static NSArray<NSDictionary *> *SKSegmentsOfItem(id item, double c0, double c1, double t0, double rate, int depth) {
+    if (depth > 8) return @[];
+    id owner = SKNestedOwner(item);
+    if (owner) {
+        id seq = ((id(*)(id,SEL))objc_msgSend)(owner, NSSelectorFromString(@"referencedSequence"));
+        id root = [seq valueForKey:@"primaryObject"];
+        if (!SKCallBool(owner, @"isMultiAngle")) return SKSegmentsInContainer(root, c0, c1, t0, rate, depth + 1);
+        NSArray *out = @[];
+        for (id angle in SKActiveAudioAngles(owner)) {
+            CMTimeRange eff;
+            if (!SKInvokeRange(root, @"effectiveRangeOfObject:", angle, &eff) || !CMTIME_IS_NUMERIC(eff.start)) continue;
+            double s = CMTimeGetSeconds(eff.start), a = MAX(c0, s), b = MIN(c1, s + CMTimeGetSeconds(eff.duration));
+            if (b - a < 1e-4) continue;
+            double c = SKClippedStart(angle, 1) + (a - s);
+            out = SKFillSegments(out, SKSegmentsInContainer(angle, c, c + (b - a), t0 + (a - c0) / rate, rate, depth + 1));
+        }
+        return out;
+    }
+    if (SKCallBool(item, @"isConnectedStoryline")) return SKSegmentsInContainer(item, c0, c1, t0, rate, depth + 1);
+    NSArray *assets = SKOwnAssets(item);
+    NSMutableArray *withWords = [NSMutableArray array], *audioOnly = [NSMutableArray array], *hearable = [NSMutableArray array];
+    SEL asc = NSSelectorFromString(@"audioSourceCount");
+    for (id a in assets) {
+        if ([a respondsToSelector:asc] && ((long(*)(id,SEL))objc_msgSend)(a, asc) == 0) continue;   // stills, silent video
+        [hearable addObject:a];
+        if (SKPhrasesForAsset(a)) { [withWords addObject:a]; if (!SKAssetHasVideo(a)) [audioOnly addObject:a]; }
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    for (id a in withWords.count ? (audioOnly.count ? audioOnly : withWords) : hearable) {
+        double origin = 0; CMTimeRange un;
+        if (assets.count > 1 && SKAssetOriginInClip(item, a, &origin)) {}
+        else if (SKInvokeRange(item, SKClipRate(item) != 1 ? @"untimedUnclippedRange" : @"unclippedRange", nil, &un) && CMTIME_IS_NUMERIC(un.start)) origin = CMTimeGetSeconds(un.start);
+        else continue;
+        [out addObject:@{@"asset": a, @"t0": @(t0), @"dur": @((c1 - c0) / rate), @"trim": @(c0 - origin), @"rate": @(rate), @"words": @(withWords.count > 0)}];
+    }
+    return out;
+}
+// All stretches inside a compound / multicam clip's visible part; nil for any other clip.
+static NSArray<NSDictionary *> *SKNestedSegments(id clip) {
+    id owner = SKNestedOwner(clip);
+    if (!owner) return nil;
+    NSArray *segs = @[];
+    @try {
+        double rate = SKClipRate(clip), c0 = SKClippedStart(clip, rate); CMTimeRange c;
+        if (!SKInvokeRange(clip, @"clippedRange", nil, &c)) return segs;
+        segs = SKSegmentsOfItem(clip, c0, c0 + CMTimeGetSeconds(c.duration) * rate, c0, 1, 0);
+        static NSString *last; NSMutableString *d = [NSMutableString string];
+        for (NSDictionary *s in segs) [d appendFormat:@"\n  %@ at %.3f for %.3f = file %.3f, rate %.4f%@", SKMediaPath(s[@"asset"]).lastPathComponent,
+            [s[@"t0"] doubleValue], [s[@"dur"] doubleValue], [s[@"trim"] doubleValue], [s[@"rate"] doubleValue], [s[@"words"] boolValue] ? @"" : @" (no transcript)"];
+        NSString *line = [NSString stringWithFormat:@"nested: %@ '%@' from %.3f, rate %.4f: %lu stretch(es)%@", [owner class], [clip valueForKey:@"displayName"], c0, rate, (unsigned long)segs.count, d];
+        if (![line isEqualToString:last]) { last = line; TLog(@"%@", line); }
+    } @catch (id e) { TLog(@"nested clip threw %@", e); }
+    return segs;
 }
 
 // FCP's stored transcript for an asset, else one we generated this session, else nil.
@@ -2171,6 +2354,32 @@ static BOOL SKIsFiller(NSString *text) {
                 return [x[@"conn"] boolValue] == [y[@"conn"] boolValue] ? NSOrderedSame : ([x[@"conn"] boolValue] ? NSOrderedDescending : NSOrderedAscending);
             }];
         }
+        // v129: replace each compound / multicam clip by the stretches of media playing inside it. The
+        // outer entry stays (as a shell) for the timeline's length.
+        NSMutableArray<NSDictionary *> *flat = [NSMutableArray array];
+        BOOL anyNested = NO;
+        for (NSDictionary *e in entries) {
+            NSArray<NSDictionary *> *segs = SKNestedSegments(e[@"clip"]);
+            if (!segs) { [flat addObject:e]; continue; }
+            anyNested = YES;
+            double rate = [e[@"rate"] doubleValue]; if (rate <= 0) rate = 1;
+            double c0 = SKClippedStart(e[@"clip"], SKClipRate(e[@"clip"]));
+            NSMutableDictionary *shell = [e mutableCopy]; shell[@"shell"] = @YES; [flat addObject:shell];
+            for (NSDictionary *s in segs) {
+                NSMutableDictionary *m = [e mutableCopy];
+                m[@"seg"] = s; m[@"trim"] = s[@"trim"]; m[@"rate"] = @([s[@"rate"] doubleValue] * rate);
+                m[@"dur"] = @([s[@"dur"] doubleValue] / rate);
+                if (e[@"tl"]) m[@"tl"] = @([e[@"tl"] doubleValue] + ([s[@"t0"] doubleValue] - c0) / rate);
+                [flat addObject:m];
+            }
+        }
+        if (anyNested) {
+            entries = flat;
+            if (sequenceMode) [entries sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+                double a = [x[@"tl"] doubleValue], b = [y[@"tl"] doubleValue];
+                return fabs(a - b) <= 1e-4 ? NSOrderedSame : a < b ? NSOrderedAscending : NSOrderedDescending;
+            }];
+        }
         BOOL connectedSince = NO;   // connected words drawn since the last primary word (no pause item then)
 
         double prevEnd = 0, timelineEnd = 0;   // end of the last spoken word, and of the last primary item
@@ -2193,7 +2402,9 @@ static BOOL SKIsFiller(NSString *text) {
                 }
             }
             if (placed && !isConn) timelineEnd = MAX(timelineEnd, tlStart + clipDur);
-            NSArray *assets = SKAssetsForItem(clip);
+            if (entry[@"shell"]) continue;
+            NSDictionary *seg = entry[@"seg"];   // v129: a stretch inside a compound / multicam clip
+            NSArray *assets = seg ? @[seg[@"asset"]] : SKOwnAssets(clip);
             if (assets.count == 0) continue;   // gaps, generators: their time shows up as a pause
             // v102: multi-asset (synced) clips: show one asset's text (audio-only ones first) and don't
             // prompt for transcripts of the others when one has words.
@@ -2206,7 +2417,7 @@ static BOOL SKIsFiller(NSString *text) {
             }
             for (id asset in useAssets) {
                 NSArray<NSArray<SKRawWord *> *> *rawPhrases = SKPhrasesForAsset(asset);
-                if (!rawPhrases) { [missingAssets addObject:asset]; if (![missingClips containsObject:clip]) [missingClips addObject:clip]; continue; }
+                if (!rawPhrases) { if (!seg || ![missingAssets containsObject:asset]) [missingAssets addObject:asset]; if (![missingClips containsObject:clip]) [missingClips addObject:clip]; continue; }
                 double trimStart = trimStart0;
                 CMTime originTime = clipRange.start;
                 if (multi) {
@@ -2229,6 +2440,7 @@ static BOOL SKIsFiller(NSString *text) {
                 // v106: a word cut down to less than one project frame at a clip edge isn't shown: a
                 // delete must stop on a frame line, so it could never be removed (a 0.03 s "uh" sliver
                 // before "severe" stayed listed after Delete fillers). In media seconds.
+                BOOL cut = placed || seg;   // words outside [trimStart, trimStart + srcDur) are trimmed away
                 double minKeep = placed ? CMTimeGetSeconds(SKFrameDuration()) * rate : 0;
                 for (NSArray<SKRawWord *> *pw in rawPhrases) {
                     BOOL opened = NO;
@@ -2239,18 +2451,27 @@ static BOOL SKIsFiller(NSString *text) {
                         // left inside the clip; with accurate times a word you can still partly hear stays.
                         // v88: when Detect stored the word's main sound (row[4..5]), judge by that: at least
                         // 0.1 s of it (or 60% of a shorter one) must be in the clip; a faint tail doesn't count.
-                        NSArray *crow = (placed && rw.pk >= 0 && rw.pk < (NSInteger)[entry[@"words"] count]) ? entry[@"words"][rw.pk] : nil;
+                        NSArray *crow = (cut && rw.pk >= 0 && rw.pk < (NSInteger)[entry[@"words"] count]) ? entry[@"words"][rw.pk] : nil;
                         if (crow.count >= 6 && [crow[5] doubleValue] > [crow[4] doubleValue]) {
                             double cs = [crow[4] doubleValue], ce = [crow[5] doubleValue];
                             double ck = MIN(ce, trimStart + srcDur) - MAX(cs, trimStart);
                             if (ck < MIN(0.10, 0.6 * (ce - cs)) - 1e-4) continue;   // trimmed away
                             if ((cs < trimStart || ce > trimStart + srcDur) && ck < minKeep - 1e-4) continue;   // sub-frame sliver at a cut
-                        } else if (placed) { double kept = MIN(e, trimStart + srcDur) - MAX(s, trimStart);
+                        } else if (cut) { double kept = MIN(e, trimStart + srcDur) - MAX(s, trimStart);
                             if (kept < MIN(0.06, (e - s) / 2) - 1e-4 || (e - s < 1e-4 && (s < trimStart - 0.001 || s >= trimStart + srcDur - 0.001))) continue;   // trimmed away
                             if ((s < trimStart || e > trimStart + srcDur) && kept < minKeep - 1e-4) continue; }   // sub-frame sliver at a cut
                         SKWord *word = [SKWord new];
                         word.srcStart = s; word.srcEnd = e; word.origStart = rw.os; word.origEnd = rw.oe; word.mediaPath = path;
                         if (!sequenceMode) { word.sourceClip = clip; word.clipOrigin = originTime; word.clipFrame = clipFrame; }
+                        if (seg) {
+                            word.nested = YES;
+                            word.srcStart = MAX(s, trimStart); word.srcEnd = MIN(e, trimStart + srcDur);   // a word cut by an edit inside the clip
+                            if (!sequenceMode) {   // where the word plays in the outer clip, as an offset from its file time
+                                double at = [seg[@"t0"] doubleValue] + (s - trimStart) / rate;
+                                word.clipOrigin = CMTimeMakeWithSeconds(at - s, 720000);
+                                word.clipShift = at - s - CMTimeGetSeconds(clipRange.start);
+                            }
+                        }
                         word.original = t;
                         NSString *fixed = corrections[[NSString stringWithFormat:@"%.3f", rw.os]];
                         word.text = fixed ?: t;
@@ -2296,7 +2517,7 @@ static BOOL SKIsFiller(NSString *text) {
                             if (tcW > 0) {
                                 // Timeline: timeline time. Browser clip: time into the media, or the clip's own timecode.
                                 NSString *tc = placed ? (tcMode == 2 ? SKTimecodeDF(word.tlStart) : SKStampText(word.tlStart, SKFrameDuration(), tcMode))
-                                                      : SKStampText(tcMode == 2 ? CMTimeGetSeconds(originTime) + s : s, clipFrame, tcMode);
+                                                      : SKStampText((tcMode == 2 ? CMTimeGetSeconds(word.clipOrigin) : word.clipShift) + (seg ? word.srcStart : s), clipFrame, tcMode);
                                 add([NSString stringWithFormat:@"\t%@\t", tc], stamp);
                             }
                             opened = YES;
@@ -3223,6 +3444,8 @@ static NSString *SKTimelineSignature(void) {
         double a = 0, b = 0, d = 0;
         SKClipPlacement(clip, &a, &b, &d);
         [sig appendFormat:@"%p:%.3f:%.3f:%.3f;", clip, a, b, d];
+        if (SKCallBool(clip, @"isMultiAngle"))   // v129: switching a multicam clip's audio angle changes the words
+            @try { [sig appendFormat:@"%@;", [[[SKListOf(clip, @"audioAngles") valueForKey:@"description"] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]; } @catch (id e) {}
     }
     for (NSDictionary *c in SKConnectedOverGaps(primary, SKPrimaryGaps(primary)))
         [sig appendFormat:@"c%p:%.3f:%.3f:%.3f;", c[@"clip"], [c[@"tl"] doubleValue], [c[@"trim"] doubleValue], [c[@"dur"] doubleValue]];
@@ -3328,12 +3551,12 @@ static NSString *SKTimelineSignature(void) {
         if (![ctx respondsToSelector:NSSelectorFromString(@"time")]) return;
         CMTime ct = ((CMTime(*)(id,SEL))objc_msgSend)(ctx, NSSelectorFromString(@"time"));
         if (!CMTIME_IS_NUMERIC(ct)) return;
-        double t = CMTimeGetSeconds(CMTimeSubtract(ct, sample.clipOrigin));
+        double t = CMTimeGetSeconds(CMTimeSubtract(ct, sample.clipOrigin)) + sample.clipShift;
         NSArray<SKWord *> *ws = self.words;
         NSInteger lo = -1, hi = ws.count;   // last word with srcStart <= t (pauses are not in the source view)
-        while (hi - lo > 1) { NSInteger mid = (lo + hi) / 2; if (ws[mid].srcStart <= t + 0.02) lo = mid; else hi = mid; }
+        while (hi - lo > 1) { NSInteger mid = (lo + hi) / 2; if (ws[mid].srcStart + ws[mid].clipShift <= t + 0.02) lo = mid; else hi = mid; }
         NSRange hit = NSMakeRange(NSNotFound, 0);
-        if (lo >= 0 && ws[lo].sourceClip == sample.sourceClip && t <= ws[lo].srcEnd + 1.5) hit = ws[lo].range;
+        if (lo >= 0 && ws[lo].sourceClip == sample.sourceClip && t <= ws[lo].srcEnd + ws[lo].clipShift + 1.5) hit = ws[lo].range;
         [self sk_highlight:hit];
     } @catch (id e) {}
 }
@@ -3611,7 +3834,7 @@ static NSString *SKTimecodeDF(double t) {
     void (^flush)(void) = ^{
         if (seg.count == 0) return;
         SKWord *a = seg.firstObject, *b = seg.lastObject;
-        double s = isnan(a.tlStart) ? a.srcStart : a.tlStart, e = isnan(b.tlEnd) ? b.srcEnd : b.tlEnd;
+        double s = isnan(a.tlStart) ? a.srcStart + a.clipShift : a.tlStart, e = isnan(b.tlEnd) ? b.srcEnd + b.clipShift : b.tlEnd;
         [out appendFormat:@"%@ - %@\n%@\n%@\n\n", SKTimecodeDF(s), SKTimecodeDF(e), a.speaker ?: @"Unknown",
             [[seg valueForKey:@"text"] componentsJoinedByString:@" "]];
         [seg removeAllObjects];
@@ -3646,15 +3869,16 @@ static NSString *SKClockMS(double t) {
 }
 - (NSString *)sk_exportSpeakerBlocks {
     NSMutableString *out = [NSMutableString string];
-    NSString *title = self.timelineName.length ? self.timelineName
+    SKWord *firstWord = nil; NSMutableSet *sources = [NSMutableSet set]; BOOL anyNested = NO;
+    for (SKWord *w in self.words) if (!w.pause && w.text.length) { if (!firstWord) firstWord = w; anyNested |= w.nested; [sources addObject:w.sourceKey]; }
+    NSString *title = self.timelineName.length ? self.timelineName : firstWord.nested ? firstWord.sourceName
         : [[self.mediaPaths.firstObject lastPathComponent] stringByDeletingPathExtension];
     if (title.length) [out appendFormat:@"%@\n\n", title];
     // Source view with several clips: each file's times start at 0, so each file gets its own
     // name line and blocks never run across files.
-    BOOL multiFile = !self.timelineName.length && self.mediaPaths.count > 1;
+    BOOL multiFile = !self.timelineName.length && (anyNested ? sources.count : self.mediaPaths.count) > 1;
     if (multiFile) [out setString:@""];
-    if (multiFile) { SKWord *f = nil; for (SKWord *w in self.words) if (!w.pause && w.text.length) { f = w; break; }
-        if (f.mediaPath) [out appendFormat:@"%@\n\n", [[f.mediaPath lastPathComponent] stringByDeletingPathExtension]]; }
+    if (multiFile && firstWord.sourceName.length) [out appendFormat:@"%@\n\n", firstWord.sourceName];
     NSMutableArray<NSString *> *paras = [NSMutableArray array];
     NSMutableArray<NSString *> *para = [NSMutableArray array];
     __block double bStart = NAN, bEnd = NAN;
@@ -3674,16 +3898,16 @@ static NSString *SKClockMS(double t) {
     for (SKWord *w in self.words) {
         if (w.pause || w.text.length == 0) continue;
         BOOL tl = !isnan(w.tlStart);
-        double s = tl ? w.tlStart : w.srcStart, e = tl ? w.tlEnd : w.srcEnd;
+        double s = tl ? w.tlStart : w.srcStart + w.clipShift, e = tl ? w.tlEnd : w.srcEnd + w.clipShift;
         if (prev) {
-            double ps = tl && !isnan(prev.tlStart) ? prev.tlStart : prev.srcStart, pe = tl && !isnan(prev.tlEnd) ? prev.tlEnd : prev.srcEnd;
+            double ps = tl && !isnan(prev.tlStart) ? prev.tlStart : prev.srcStart + prev.clipShift, pe = tl && !isnan(prev.tlEnd) ? prev.tlEnd : prev.srcEnd + prev.clipShift;
             double gap = s - pe;
             BOOL cut = ![w.mediaPath ?: @"" isEqualToString:prev.mediaPath ?: @""]
-                || (tl && fabs((w.srcStart - prev.srcStart) - (s - ps)) > 0.5);
+                || ((tl || w.nested) && fabs((w.srcStart - prev.srcStart) - (s - ps)) > 0.5);
             // (Not on a file change in timeline view: a synchronized clip holds several mics of one person.)
-            BOOL newFile = !tl && ![w.mediaPath ?: @"" isEqualToString:prev.mediaPath ?: @""];
+            BOOL newFile = !tl && ![w.sourceKey isEqualToString:prev.sourceKey];
             if (newFile || ![w.speaker ?: @"" isEqualToString:bSpeaker ?: @""] || gap >= 4.0) endBlock();
-            if (newFile) [out appendFormat:@"%@\n\n", [[w.mediaPath lastPathComponent] stringByDeletingPathExtension] ?: @""];
+            if (newFile) [out appendFormat:@"%@\n\n", w.sourceName];
             else if (cut || gap >= 1.5) {   // only between sentences: cuts that drop an um mid-sentence don't split it
                 unichar last = prev.text.length ? [prev.text characterAtIndex:prev.text.length - 1] : 0;
                 if (last == '.' || last == '?' || last == '!' || last == '"' || last == 0x201D) endPara();
@@ -3714,7 +3938,7 @@ static NSString *SKClockMS(double t) {
         if (!para || w.paragraphStart || (w.speaker && ![w.speaker isEqualToString:lastSpeaker])) {
             flush();
             para = [NSMutableString string];
-            double t = isnan(w.tlStart) ? w.srcStart : w.tlStart;
+            double t = isnan(w.tlStart) ? w.srcStart + w.clipShift : w.tlStart;
             if (timecodes) [para appendFormat:@"[%@] ", SKTimecode(t)];
             if (anySpeaker) [para appendFormat:@"%@: ", w.speaker ?: @"Unknown"];
             lastSpeaker = w.speaker;
@@ -4266,6 +4490,59 @@ static IMP SKOverride(Class cls, SEL sel, IMP imp) {
 
 static IMP o_ids, o_image, o_alt, o_button;
 
+// v129: with 6 or more tabs, FCP's -_finishSetCurrentItems builds only the ones on a short built-in
+// list and drops the rest. A compound clip on the timeline already has 5 (Video, Color, Audio, Info,
+// Share), so adding ours made both Transcript and Color vanish (titles, v79: same cause). That method
+// is the list's only reader and asks for -count only for this check, so this list holds every tab but
+// never reports more than 5.
+@interface SKTabList : NSArray
+@property (nonatomic, strong) NSArray *tabs;
+@end
+@implementation SKTabList
+- (NSUInteger)count { return MIN(self.tabs.count, (NSUInteger)5); }
+- (id)objectAtIndex:(NSUInteger)i { return [self.tabs objectAtIndex:i]; }
+- (BOOL)containsObject:(id)o { return [self.tabs containsObject:o]; }
+- (id)copyWithZone:(NSZone *)z { return self; }
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)st objects:(id __unsafe_unretained [])buf count:(NSUInteger)len {
+    return [self.tabs countByEnumeratingWithState:st objects:buf count:len];
+}
+@end
+// The tab bar's buttons are a fixed row of 5 from FCP's nib, and -_setupTabSelector asks for one per
+// tab (-objectAtIndex:, which throws and aborts FCP past the end), so a sixth tab needs a sixth
+// button: a copy of the last one. NO when that isn't possible; the caller must then stay at 5 tabs.
+static BOOL SKEnsureTabButtons(id module, NSUInteger n) {
+    @try {
+        NSStackView *row = nil;
+        unsigned int count = 0; Ivar *ivars = class_copyIvarList(objc_getClass("FFInspectorTabModule"), &count);
+        for (unsigned int i = 0; i < count && !row; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') continue;
+            id v = object_getIvar(module, ivars[i]);
+            if ([v isKindOfClass:[NSStackView class]] && [[(NSStackView *)v views].lastObject isKindOfClass:[NSButton class]]) row = v;
+        }
+        free(ivars);
+        if (!row) return NO;
+        while (row.views.count < n) {
+            NSUInteger before = row.views.count;
+            NSButton *last = (NSButton *)row.views.lastObject;
+            id target = last.target; last.target = nil;
+            NSData *data = [NSKeyedArchiver archivedDataWithRootObject:last requiringSecureCoding:NO error:NULL];
+            last.target = target;
+            NSKeyedUnarchiver *u = data ? [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:NULL] : nil;
+            u.requiresSecureCoding = NO;
+            NSButton *b = [u decodeObjectForKey:NSKeyedArchiveRootObjectKey];
+            if (![b isKindOfClass:[NSButton class]]) { TLog(@"tab button copy failed"); return NO; }
+            b.target = target; b.action = last.action; b.tag = NSIntegerMax; b.enabled = NO; b.hidden = YES;
+            NSStackViewGravity g = NSStackViewGravityCenter;
+            for (NSStackViewGravity k = NSStackViewGravityTop; k <= NSStackViewGravityBottom; k++) if ([[row viewsInGravity:k] containsObject:last]) g = k;
+            [row addView:b inGravity:g];
+            [row setVisibilityPriority:NSStackViewVisibilityPriorityNotVisible forView:b];
+            if (row.views.count <= before || row.views.lastObject != b) { TLog(@"tab button row refused a copy"); return NO; }
+            TLog(@"tab button %lu added (%@, target %@, action %@)", (unsigned long)row.views.count, [b class], [target class], NSStringFromSelector(b.action));
+        }
+        return YES;
+    } @catch (id e) { TLog(@"tab buttons threw %@", e); return NO; }
+}
 static BOOL h_ids(id self, SEL _cmd, id items, __autoreleasing id *outIds, __autoreleasing id *outMap) {
     BOOL r = ((BOOL(*)(id,SEL,id,__autoreleasing id*,__autoreleasing id*))o_ids)(self,_cmd,items,outIds,outMap);
     @try {
@@ -4295,7 +4572,7 @@ static BOOL h_ids(id self, SEL _cmd, id items, __autoreleasing id *outIds, __aut
         if ([sample isKindOfClass:[NSArray class]]) value = @[@"SKInspectorModuleTranscript"];
         else if ([sample isKindOfClass:[NSString class]]) value = @"SKInspectorModuleTranscript";
         else value = [SKInspectorModuleTranscript class];
-            [map setObject:value forKey:kTabIdent];
+        [map setObject:value forKey:kTabIdent];
         // Right after Info (before FCP's Share tab on browser clips), else at the end.
         NSMutableArray *newIds = [ids mutableCopy];
         NSUInteger infoIdx = NSNotFound;
@@ -4304,6 +4581,9 @@ static BOOL h_ids(id self, SEL _cmd, id items, __autoreleasing id *outIds, __aut
         if (infoIdx == NSNotFound) [newIds addObject:kTabIdent]; else [newIds insertObject:kTabIdent atIndex:infoIdx + 1];
         static NSString *lastOrder; NSString *order = [newIds componentsJoinedByString:@","];
         if (![order isEqual:lastOrder]) { lastOrder = order; TLog(@"tabs: %@", order); }
+        if (newIds.count > 5 && !SKEnsureTabButtons(self, newIds.count)) [newIds removeObject:@"FFInspectorTabProjectSharingIdentifier"];
+        if (newIds.count > 5 && !SKEnsureTabButtons(self, newIds.count)) return r;   // still too many: leave FCP's own tabs alone
+        if (newIds.count > 5) { SKTabList *l = [SKTabList new]; l.tabs = [newIds copy]; *outIds = (id)l; return r; }
         *outIds = [*outIds isKindOfClass:[NSOrderedSet class]] ? (id)[NSOrderedSet orderedSetWithArray:newIds] : (id)newIds;
     } @catch (id e) { TLog(@"h_ids threw %@", e); }
     return r;
@@ -4572,5 +4852,5 @@ __attribute__((constructor)) static void tab_init(void) {
     o_panelURLs = SKOverride(op, @selector(URLs), (IMP)h_panelURLs);
     SKInstallInspectorRestore();
     SKInstallBrowseHook();
-    TLog(@"Transcript Tab 1.5.0 loaded");
+    TLog(@"Transcript Tab 1.5.1 loaded");
 }

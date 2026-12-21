@@ -58,7 +58,7 @@ Every section header (Cleanup, Speakers, View, Find & Replace, Transcript) folds
 1. Select a clip in the browser, or in the timeline.
 2. Open the inspector (**Cmd-4**) and click the tab with the little quote-lines icon. It sits right after **Info**.
 
-For a browser clip the tabs read Video, Audio, Info, **Transcript**, Share. For a clip in the timeline they read Video, Color, Audio, Info, **Transcript**.
+For a browser clip the tabs read Video, Audio, Info, **Transcript**, Share. For a clip in the timeline they read Video, Color, Audio, Info, **Transcript** (a compound clip also has Share).
 
 Titles and generators (Motion effects) get no Transcript tab. They have no speech, and adding a tab would hide their own Title / Text tabs.
 
@@ -111,6 +111,8 @@ Select a clip in the browser. The panel shows that clip's transcript, a blank li
 Pick a sound bite by reading it, drag across it, press **E**. That is the whole workflow.
 
 Synchronized clips (camera plus a separate recorder file) show the transcript of the audio file and line up with it, in the browser and in the timeline.
+
+**Compound clips** show the speech inside them, trimmed and in order, as if the clips were laid out on the timeline. **Multicam clips** show the words of the active audio angle; switch the audio angle and the text follows. Deleting words cuts the compound or multicam clip on your timeline, not what is inside it.
 
 (The browser's list view works too, but drag-select with real E / W / D keys there is not yet tried by hand.)
 
@@ -273,7 +275,7 @@ Exports from timeline view use timeline times; from source view they use the cli
 ## Known limits
 
 - Built for **Final Cut Pro 12.4 / 13** with **SpliceKit 3.3.9**. A Final Cut or SpliceKit update can break it.
-- Not yet tried: multicam and compound clips, projects that start at a timecode other than 00:00:00:00, and retimed *connected* clips. Retimed and rate-conformed primary clips are handled.
+- Not yet tried: projects that start at a timecode other than 00:00:00:00, and retimed *connected* clips. Retimed and rate-conformed primary clips are handled.
 - Final Cut's transcript decides the words. If it misheard, correct the word by hand (section 10).
 - Speaker detection is partial on real interviews (see section 7).
 - Find matches inside words; there is no whole-word option.

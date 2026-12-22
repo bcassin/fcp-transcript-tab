@@ -1,0 +1,47 @@
+name: Something isn't working
+description: Tell us what went wrong. You don't need to be technical.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Reports are public. Please leave out client names and anything else you want to keep private, and check that screenshots don't show a transcript you can't share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead. Say whether you were working with a browser clip or in the timeline. Screenshots help.
+    validations:
+      required: true
+  - type: input
+    id: fcp
+    attributes:
+      label: Final Cut Pro version
+      description: "Final Cut Pro > About Final Cut Pro"
+      placeholder: "13.0.1"
+    validations:
+      required: true
+  - type: input
+    id: splicekit
+    attributes:
+      label: SpliceKit version
+      description: Open the SpliceKit app, then choose SpliceKit > About SpliceKit.
+      placeholder: "4.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: mac
+    attributes:
+      label: Which kind of Mac?
+      options:
+        - Apple silicon (M1 or later)
+        - Intel
+        - Not sure
+  - type: textarea
+    id: log
+    attributes:
+      label: Log file (optional, but it helps a lot)
+      description: |
+        macOS deletes this log when you restart, so get it before you restart your Mac.
+        In Finder, choose Go > Go to Folder, paste /tmp/transcript-tab.log and press Return. Drag transcript-tab.log in here.
+        If GitHub won't take it, compress it first (right-click > Compress).
+        The log can contain file names, speaker names and some words from your transcripts, so look through it before you post it.

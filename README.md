@@ -125,6 +125,19 @@ curl -fsSL https://raw.githubusercontent.com/bcassin/fcp-transcript-tab/main/ins
 
 Your transcripts, speaker names and word corrections stay.
 
+## Something not working?
+
+[Report a problem](https://github.com/bcassin/fcp-transcript-tab/issues/new?template=problem.yml)
+(needs a free GitHub account). Please include:
+- What you did, what you expected, and what happened instead.
+- Your Final Cut Pro and SpliceKit versions.
+- The log file if you can: in Finder, choose **Go › Go to Folder…** and paste
+  `/tmp/transcript-tab.log`. macOS deletes it when you restart, so get it before you restart your
+  Mac.
+
+Reports are public, and the log can contain file names, speaker names and some words from your
+transcripts, so look through it before you post it.
+
 ## Good to know
 
 - **Transcribing writes to your library.** The Transcribe button saves Final Cut Pro's transcript
@@ -142,7 +155,6 @@ Your transcripts, speaker names and word corrections stay.
 - **Word timing** is good but not perfect: a short "um" or "ah" the speech model never wrote down
   can't show at all, and very quiet words at a cut can still be judged wrongly.
 - **Find** matches inside words ("the" also finds "they").
-- A log is written to `/tmp/transcript-tab.log`, which helps when something doesn't work.
 
 ## Credits
 

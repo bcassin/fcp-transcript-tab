@@ -60,8 +60,8 @@ SpliceKit-patched copy of Final Cut Pro.
 
 ## Requirements
 
-- Final Cut Pro **13.0** patched with **SpliceKit 3.3.9** (1.3.2 was the last release tested on
-  FCP 12.4). Transcript Tab uses Final Cut Pro's private classes, so other versions of FCP or
+- Final Cut Pro **13.0** patched with SpliceKit: [3.3.9](https://github.com/elliotttate/SpliceKit)
+  or [4.x](https://github.com/latenitefilms/SpliceKit) (1.3.2 was the last release tested on FCP 12.4). Transcript Tab uses Final Cut Pro's private classes, so other versions of FCP or
   SpliceKit may need changes.
 - macOS 14 or later, Apple silicon or Intel. Speaker detection and precise word timing need Apple
   silicon (SpliceKit's Parakeet tools are Apple silicon only).
@@ -71,37 +71,59 @@ SpliceKit-patched copy of Final Cut Pro.
 
 ## Install
 
-1. Download `TranscriptTab-1.5.1.zip` from the [Releases](../../releases) page and unzip it.
-   You get a folder called `com.innerparakeet.transcript-tab`.
-2. Move that folder into SpliceKit's plugins folder:
+1. Quit Final Cut Pro.
+2. Open **Terminal** (Applications › Utilities), paste this line and press Return:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/bcassin/fcp-transcript-tab/main/install.sh | bash
+   ```
+3. Open the SpliceKit-patched Final Cut Pro. Select a clip, then click the new tab in the
+   inspector.
+
+Run the same line again to update. Your speaker names and word corrections are kept.
+
+Please use the Terminal line rather than downloading the zip in a browser: macOS blocks plugins
+that come through a browser.
+
+<details>
+<summary>Install by hand instead</summary>
+
+1. Download the zip from the [latest release](../../releases/latest) and unzip it. You get a folder
+   called `com.innerparakeet.transcript-tab`.
+2. Quit Final Cut Pro and move that folder into SpliceKit's plugins folder:
    `~/Library/Application Support/SpliceKit/plugins/`
    (In Finder: Go › Go to Folder…, paste the path, press Return.)
-3. Downloaded plugins are marked as coming from the internet. Clear that mark by running this
-   in Terminal:
+3. Clear the mark macOS puts on downloads by running this in Terminal:
    ```bash
    xattr -dr com.apple.quarantine ~/Library/Application\ Support/SpliceKit/plugins/com.innerparakeet.transcript-tab
    ```
-4. Quit and reopen the SpliceKit-patched Final Cut Pro. Select a clip, then click the new tab in
-   the inspector.
+4. Open Final Cut Pro again.
 
 If you skipped step 3, macOS shows a "TranscriptTab.dylib Not Opened" prompt when Final Cut Pro
 starts. Click **Done** (not Move to Trash), quit Final Cut Pro, run the command from step 3, and
 open it again.
+
+</details>
 
 ### Install from source
 
 ```bash
 git clone <this repository>
 cd fcp-transcript-tab
-./install.sh
+tools/install-from-source.sh
 ```
 
 Then restart Final Cut Pro. `./build.sh` on its own builds the release zip into `dist/`.
 
 ### Remove
 
-Delete `~/Library/Application Support/SpliceKit/plugins/com.innerparakeet.transcript-tab` and
-restart Final Cut Pro.
+Quit Final Cut Pro and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bcassin/fcp-transcript-tab/main/install.sh | bash -s uninstall
+```
+
+Your transcripts, speaker names and word corrections stay.
 
 ## Good to know
 

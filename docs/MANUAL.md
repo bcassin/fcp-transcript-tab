@@ -274,7 +274,7 @@ Exports from timeline view use timeline times; from source view they use the cli
 
 ## Known limits
 
-- Built for **Final Cut Pro 12.4 / 13** with **SpliceKit 3.3.9**. A Final Cut or SpliceKit update can break it.
+- Built for **Final Cut Pro 12.4 / 13** with **SpliceKit 3.3.9 or 4.x**. A Final Cut or SpliceKit update can break it.
 - Not yet tried: projects that start at a timecode other than 00:00:00:00, and retimed *connected* clips. Retimed and rate-conformed primary clips are handled.
 - Final Cut's transcript decides the words. If it misheard, correct the word by hand (section 10).
 - Speaker detection is partial on real interviews (see section 7).

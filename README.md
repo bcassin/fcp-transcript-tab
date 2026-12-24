@@ -127,8 +127,26 @@ Your transcripts, speaker names and word corrections stay.
 
 ## Something not working?
 
-[Report a problem](https://github.com/bcassin/fcp-transcript-tab/issues/new?template=problem.yml)
-(needs a free GitHub account). Please include:
+**Try your AI assistant first.** If you use one that can read files on your Mac, such as Claude Code,
+it can often find the problem in minutes. All the source code is here for it to read. Paste this in
+and describe your problem at the end:
+
+```
+I'm having a problem with this Final Cut Pro plugin: https://github.com/bcassin/fcp-transcript-tab
+Read the README, the manual, the source code and the open and closed issues.
+Then check these logs on my Mac: /tmp/transcript-tab.log and ~/Library/Logs/SpliceKit/splicekit.log
+Tell me what's wrong and how to fix it. Ask me before you change anything, and don't touch my Final Cut Pro libraries.
+If it's a bug in the plugin itself, write a short report for the developer: the cause, the exact code change you suggest, and my Final Cut Pro, SpliceKit and plugin versions. Leave out client names and transcript text.
+My problem:
+```
+
+**Still stuck, or found a bug?**
+[Report a problem](https://github.com/bcassin/fcp-transcript-tab/issues/new?template=problem.yml) (needs a free GitHub
+account) and include what your assistant found. If it worked out a fix, please send that too, either
+pasted into the report or as a pull request. I'll test it and, if it works, build it into the next
+version so everyone gets it.
+
+No assistant? No problem. Please include:
 - What you did, what you expected, and what happened instead.
 - Your Final Cut Pro and SpliceKit versions.
 - The log file if you can: in Finder, choose **Go › Go to Folder…** and paste
@@ -137,6 +155,8 @@ Your transcripts, speaker names and word corrections stay.
 
 Reports are public, and the log can contain file names, speaker names and some words from your
 transcripts, so look through it before you post it.
+
+It takes a village :)
 
 ## Good to know
 

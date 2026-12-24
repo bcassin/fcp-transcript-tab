@@ -282,4 +282,14 @@ Exports from timeline view use timeline times; from source view they use the cli
 - Bulk deletes make one undo step per range.
 - The tab's accessibility label reads "(null) Inspector".
 
-If something goes wrong, the log is at `/tmp/splicekit-transcript-tab-spike.log` (`/tmp/transcript-tab.log` in the public release). Mention what you were doing and the last few lines of it.
+---
+
+## Something not working?
+
+**Try your AI assistant first.** If it can read files on your Mac, like Claude Code, it can often find the problem in minutes. There's a prompt to paste in on the [GitHub page](https://github.com/bcassin/fcp-transcript-tab#something-not-working).
+
+**Still stuck, or found a fix?** [Send it to me](https://github.com/bcassin/fcp-transcript-tab/issues/new?template=problem.yml) (needs a free GitHub account). I'll test fixes and build the good ones into the next version.
+
+The log is at `/tmp/transcript-tab.log`. macOS deletes it when you restart, so get it first.
+
+It takes a village :)

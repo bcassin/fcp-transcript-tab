@@ -2,7 +2,7 @@
 """Convert MANUAL.md (the small Markdown subset it uses) to one self-contained, styled HTML page.
 
 Supported: # / ## / ### headings, paragraphs, bullet and numbered lists (one nesting level via indentation),
-tables, **bold**, *italic*, `inline code`, horizontal rules. Standard library only.
+tables, **bold**, *italic*, `inline code`, [web links](https://...), horizontal rules. Standard library only.
 
 Figure directive (screenshot with numbered badges; PNG is embedded as base64):
     @figure path/to/image.png WIDTH HEIGHT
@@ -57,6 +57,7 @@ def inline(text):
     text = html.escape(text, quote=False)
     text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
     text = re.sub(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])", r"<em>\1</em>", text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)\"]+)\)", r'<a href="\2">\1</a>', text)
     def seclink(m):
         parts = re.split(r"(, | and | to )", m.group(2))
         out = []
